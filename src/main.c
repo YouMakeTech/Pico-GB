@@ -1,5 +1,6 @@
 /**
  * Copyright (C) 2022 by Mahyar Koshkouei <mk@deltabeard.com>
+ * Modified by Gabriel Rodgers <Embedded Systems Design Club @ OSU>
  * 
  * Permission to use, copy, modify, and/or distribute this software for any
  * purpose with or without fee is hereby granted.
@@ -19,6 +20,10 @@
 #define ENABLE_SDCARD	1
 #define PEANUT_GB_HIGH_LCD_ACCURACY 1
 #define PEANUT_GB_USE_BIOS 0
+
+// Added settings
+#define ENABLE_JOYSTICK 	0
+#define ENABLE_ROTARY_ENCODER 	0
 
 /* Use DMA for all drawing to LCD. Benefits aren't fully realised at the moment
  * due to busy loops waiting for DMA completion. */
@@ -55,6 +60,8 @@
 #include <pico/multicore.h>
 #include <sys/unistd.h>
 #include <hardware/irq.h>
+#include <hardware/i2c.h>
+#include <hardware/dma.h>
 
 /* Project headers */
 #include "hedley.h"
@@ -80,6 +87,68 @@
 #define GPIO_RS		20
 #define GPIO_RST	21
 #define GPIO_LED	22
+
+/* Extended GPIO Connections. */
+#if ENABLE_JOYSTICK
+	#define GPIO_I2C0_SDA 	0
+	#define GPIO_I2C0_SCL 	1
+#endif
+
+#if ENABLE_ROTARY_ENCODER
+	#define GPIO_VOL_DT	 	10
+	#define GPIO_VOL_CLK	11
+	#define GPIO_VOL_MUTE	16
+#endif
+
+/* I2C addresses and commands for joystick control */
+#if ENABLE_JOYSTICK
+	#define ADS7830_ADDRESS     0x48    // | 1 for read
+	#define ADS7830_CMD_CH0     0x8C    // last nibble = internal ref = on, A/D converter = on
+	#define ADS7830_CMD_CH1     0xCC
+#endif
+
+#if ENABLE_ROTARY_ENCODER
+	/* Volatile globals */
+	volatile uint8_t g_volume = 0;
+	volatile uint8_t g_mute = 0;
+
+	typedef enum{
+		VOLUME_INCREASE,
+		VOLUME_DECREASE,
+		VOLUME_STABLE
+	}volume_state_t;
+#endif
+
+#if ENABLE_JOYSTICK
+	/* joystick position globals */
+	uint8_t g_default_x;
+	uint8_t g_default_y;
+	uint8_t g_x;
+	uint8_t g_y;
+#endif
+
+#if ENABLE_ROTARY_ENCODER
+/* Interrupts */
+//interrupt for volume control
+void gpio_vol_scroll(uint gpio, uint32_t event_mask) {
+	uint8_t clk = gpio_get(GPIO_VOL_CLK);
+	uint8_t dt = gpio_get(GPIO_VOL_DT);
+
+	if (dt == clk) { //cw
+		g_volume = VOLUME_INCREASE;
+	}
+	else {	 //ccw
+		g_volume = VOLUME_DECREASE;
+	}	
+}
+
+//interrupt for mute control - untested. 
+/*
+void gpio_vol_push(void_) {
+	g_mute ^= 1;	//toggle g_mute
+}
+*/
+#endif
 
 #if ENABLE_SOUND
 /**
@@ -596,7 +665,7 @@ int main(void)
 	gpio_set_function(GPIO_RS, GPIO_FUNC_SIO);
 	gpio_set_function(GPIO_RST, GPIO_FUNC_SIO);
 	gpio_set_function(GPIO_LED, GPIO_FUNC_SIO);
-
+	
 	gpio_set_dir(GPIO_UP, false);
 	gpio_set_dir(GPIO_DOWN, false);
 	gpio_set_dir(GPIO_LEFT, false);
@@ -611,7 +680,7 @@ int main(void)
 	gpio_set_dir(GPIO_LED, true);
 	gpio_set_slew_rate(GPIO_CLK, GPIO_SLEW_RATE_FAST);
 	gpio_set_slew_rate(GPIO_SDA, GPIO_SLEW_RATE_FAST);
-	
+
 	gpio_pull_up(GPIO_UP);
 	gpio_pull_up(GPIO_DOWN);
 	gpio_pull_up(GPIO_LEFT);
@@ -623,10 +692,46 @@ int main(void)
 
 	/* Set SPI clock to use high frequency. */
 	clock_configure(clk_peri, 0,
-			CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,
-			125 * 1000 * 1000, 125 * 1000 * 1000);
+		CLOCKS_CLK_PERI_CTRL_AUXSRC_VALUE_CLK_SYS,
+		125 * 1000 * 1000, 125 * 1000 * 1000);
 	spi_init(spi0, 30*1000*1000);
 	spi_set_format(spi0, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+
+#if ENABLE_ROTARY_ENCODER
+	gpio_set_function(GPIO_VOL_DT, GPIO_FUNC_SIO);
+	gpio_set_function(GPIO_VOL_CLK, GPIO_FUNC_SIO);
+	gpio_set_function(GPIO_VOL_MUTE, GPIO_FUNC_SIO);
+	gpio_set_dir(GPIO_VOL_DT, false);  
+	gpio_set_dir(GPIO_VOL_CLK, false);
+	gpio_set_dir(GPIO_VOL_MUTE, false);
+
+	/* Set up interrupts for Rotary Encoder. */
+	gpio_set_irq_enabled_with_callback(GPIO_VOL_DT, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, true, gpio_vol_scroll);
+#endif
+
+#if ENABLE_JOYSTICK
+	gpio_set_function(GPIO_I2C0_SDA, GPIO_FUNC_I2C);
+	gpio_set_function(GPIO_I2C0_SCL, GPIO_FUNC_I2C);
+	gpio_pull_up(GPIO_I2C0_SDA);
+	gpio_pull_up(GPIO_I2C0_SCL);
+
+	/* Get the default x and y coordinates of the joystick*/
+    const uint8_t write_ch0 = ADS7830_CMD_CH0;
+	const uint8_t write_ch1 = ADS7830_CMD_CH1;
+
+	i2c_init(i2c0, 400 * 1000);
+
+	uint8_t retval; 
+	retval = i2c_write_blocking(i2c0, ADS7830_ADDRESS, &write_ch0, 1, false);
+	if (retval == 1) {
+		retval = i2c_read_blocking(i2c0, ADS7830_ADDRESS, &g_default_y, 1, false);
+	}
+
+	retval = i2c_write_blocking(i2c0, ADS7830_ADDRESS, &write_ch1, 1, false);
+	if (retval == 1) {
+		retval = i2c_read_blocking(i2c0, ADS7830_ADDRESS, &g_default_x, 1, false);
+	}
+#endif
 
 #if ENABLE_SOUND
 	// Allocate memory for the stream buffer
@@ -642,6 +747,7 @@ int main(void)
 	i2s_init(&i2s_config);
 #endif
 
+//-----------------------------------------------------------------------------//
 while(true)
 {
 #if ENABLE_LCD
@@ -722,24 +828,82 @@ while(true)
 		prev_joypad_bits.b=gb.direct.joypad_bits.b;
 		prev_joypad_bits.select=gb.direct.joypad_bits.select;
 		prev_joypad_bits.start=gb.direct.joypad_bits.start;
+#if (ENABLE_JOYSTICK == 0)
 		gb.direct.joypad_bits.up=gpio_get(GPIO_UP);
 		gb.direct.joypad_bits.down=gpio_get(GPIO_DOWN);
 		gb.direct.joypad_bits.left=gpio_get(GPIO_LEFT);
 		gb.direct.joypad_bits.right=gpio_get(GPIO_RIGHT);
+#endif
 		gb.direct.joypad_bits.a=gpio_get(GPIO_A);
 		gb.direct.joypad_bits.b=gpio_get(GPIO_B);
 		gb.direct.joypad_bits.select=gpio_get(GPIO_SELECT);
 		gb.direct.joypad_bits.start=gpio_get(GPIO_START);
 
+#if ENABLE_JOYSTICK
+		uint8_t b_up = gpio_get(GPIO_UP);
+		uint8_t b_down = gpio_get(GPIO_DOWN);
+		uint8_t b_left = gpio_get(GPIO_LEFT);
+		uint8_t b_right = gpio_get(GPIO_RIGHT);
+
+		retval = i2c_write_blocking(i2c0, ADS7830_ADDRESS, &write_ch0, 1, false);
+		if (retval == 1) {
+			retval = i2c_read_blocking(i2c0, ADS7830_ADDRESS, &g_y, 1, false);
+		}
+
+		retval = i2c_write_blocking(i2c0, ADS7830_ADDRESS, &write_ch1, 1, false);
+		if (retval == 1) {
+			retval = i2c_read_blocking(i2c0, ADS7830_ADDRESS, &g_x, 1, false);
+		}
+
+		//logic for joystick movement
+		if (g_x < (g_default_x - 50)) {	//left
+			gb.direct.joypad_bits.left = 1;
+			gb.direct.joypad_bits.right = 0;
+		}
+		else if (g_x > (g_default_x + 50)) { //right
+			gb.direct.joypad_bits.left = 0;
+			gb.direct.joypad_bits.right = 1;
+		}
+		else {
+			gb.direct.joypad_bits.left = b_left;
+			gb.direct.joypad_bits.right = b_right;
+		}
+
+		if (g_y > (g_default_y + 50)) {	//down
+			gb.direct.joypad_bits.down = 0;
+			gb.direct.joypad_bits.up = 1;
+		}
+		else if (g_y < (g_default_y - 50)) { //up
+			gb.direct.joypad_bits.down = 1;
+			gb.direct.joypad_bits.up = 0;
+		}
+		else {
+			gb.direct.joypad_bits.down = b_down;
+			gb.direct.joypad_bits.up = b_up;
+		}
+#endif
+
+/* Change the volume depending on the rotary encoder */
+#if ENABLE_ROTARY_ENCODER
+		if(g_volume == VOLUME_INCREASE) {
+			i2s_increase_volume(&i2s_config);
+			g_volume = VOLUME_STABLE;
+		}
+		else if(g_volume == VOLUME_DECREASE) {
+			i2s_decrease_volume(&i2s_config);
+			g_volume = VOLUME_STABLE;
+		}
+#endif
 		/* hotkeys (select + * combo)*/
 		if(!gb.direct.joypad_bits.select) {
+
 #if ENABLE_SOUND
 			if(!gb.direct.joypad_bits.up && prev_joypad_bits.up) {
-				/* select + up: increase sound volume */
+				//select + up: increase sound volume
 				i2s_increase_volume(&i2s_config);
 			}
 			if(!gb.direct.joypad_bits.down && prev_joypad_bits.down) {
-				/* select + down: decrease sound volume */
+				//select + down: decrease sound volume
 				i2s_decrease_volume(&i2s_config);
 			}
 #endif
@@ -755,7 +919,8 @@ while(true)
 				if(manual_palette_selected>0) {
 					manual_palette_selected--;
 					manual_assign_palette(palette,manual_palette_selected);
-				}
+				}					manual_assign_palette(palette,manual_palette_selected);
+
 			}
 			if(!gb.direct.joypad_bits.start && prev_joypad_bits.start) {
 				/* select + start: save ram and resets to the game selection menu */
