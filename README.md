@@ -70,6 +70,23 @@ The SD card is used to store game roms and save game progress. For this project,
 # Building from source
 The [Raspberry Pi Pico SDK](https://github.com/raspberrypi/pico-sdk) is required to build this project. Make sure you are able to compile an [example project](https://github.com/raspberrypi/pico-examples#first--examples) before continuing.
 
+# Using an ILI9341 display (optional)
+The firmware is written for the ILI9225 by default, but it can also drive a 2.8inch ILI9341 320×240 SPI display. This is handy if you bought the wrong screen or couldn't get an ILI9225. Nothing changes for ILI9225 users.
+
+To build for the ILI9341, enable the `USE_ILI9341` option when configuring:
+
+```
+mkdir build && cd build
+cmake -DUSE_ILI9341=ON ..
+make
+```
+
+CMake remembers the option, so delete the `build` folder when switching between the two screens.
+
+* **Wiring:** same pins as the ILI9225 (see Pinout above). The pin the ILI9225 calls RS is D/C on the ILI9341 and goes to GP20. The display's MISO/SDO pin can stay unconnected.
+* **Picture:** the Game Boy screen is drawn at its native 160×144 size, centred on the display.
+* **Mirrored, upside down, or red and blue swapped?** ILI9341 modules aren't all wired the same inside. Change `MADCTL_ORIENT` in `inc/tw_9341.h` (the bits are listed in the comment above it).
+
 # Known issues and limitations
 * No copyrighted games are included with Pico-GB / RP2040-GB. For this project, you will need a FAT 32 formatted Micro SD card with roms you legally own. Roms must have the .gb extension.
 * The RP2040-GB emulator is able to run at full speed on the Pico, at the expense of emulation accuracy. Some games may not work as expected or may not work at all. RP2040-GB is still experimental and not all features are guaranteed to work.
