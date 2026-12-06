@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.13...3.23)
 include(pico_sdk_import.cmake)
 
 project(RP2040_GB C CXX ASM)
+option(USE_ILI9341 "Build for an ILI9341 (320x240) display instead of the ILI9225" OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
@@ -12,10 +13,16 @@ add_subdirectory(ext/FatFs_SPI build)
 
 add_executable(RP2040_GB
         src/main.c
-        src/mk_ili9225.c
         ext/minigb_apu/minigb_apu.c
         ext/i2s/i2s.c
 )
+
+if(USE_ILI9341)
+        target_sources(RP2040_GB PRIVATE src/tw_9341.c)
+        target_compile_definitions(RP2040_GB PRIVATE USE_ILI9341=1)
+else()
+        target_sources(RP2040_GB PRIVATE src/mk_ili9225.c)
+endif()
 
 pico_generate_pio_header(RP2040_GB ${CMAKE_CURRENT_LIST_DIR}/ext/i2s/audio_i2s.pio)
 

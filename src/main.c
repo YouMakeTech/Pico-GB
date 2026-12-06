@@ -60,7 +60,31 @@
 #include "hedley.h"
 #include "minigb_apu.h"
 #include "peanut_gb.h"
-#include "mk_ili9225.h"
+
+#ifdef USE_ILI9341
+	#include "tw_9341.h"
+	# define display_init			mk_ili9341_init
+	# define display_fill			mk_ili9341_fill
+	# define display_text			mk_ili9341_text
+	# define display_control		mk_ili9341_display_control
+	# define display_color_mode_e		ili9341_color_mode_e
+	# define DISPLAY_COLOR_MODE_FULL	ILI9341_COLOR_MODE_FULL
+	# define DISPLAY_COLOR_MODE_8COLOR	ILI9341_COLOR_MODE_8COLOR
+	# define DISPLAY_INVERT			false
+
+	
+#else
+	#include "mk_ili9225.h"
+	# define display_init			mk_ili9225_init
+	# define display_fill			mk_ili9225_fill
+	# define display_text			mk_ili9225_text
+	# define display_control		mk_ili9225_display_control
+	# define display_color_mode_e		ili9225_color_mode_e
+	# define DISPLAY_COLOR_MODE_FULL	ILI9225_COLOR_MODE_FULL
+	# define DISPLAY_COLOR_MODE_8COLOR	ILI9225_COLOR_MODE_8COLOR
+# define DISPLAY_INVERT			true
+#endif //the 9225 needs the rev bit for proper color display
+
 #include "sdcard.h"
 #include "i2s.h"
 #include "gbcolors.h"
@@ -137,11 +161,59 @@ union core_cmd {
     uint32_t full;
 };
 
+#if USE_ILI9341
+/* Position of the 160x144 Game Boy screen, centred on the LCD. */
+#define GB_SCREEN_X	((SCREEN_SIZE_X - LCD_WIDTH) / 2)
+#define GB_SCREEN_Y	((SCREEN_SIZE_Y - LCD_HEIGHT) / 2)
+#endif
+
 /* Pixel data is stored in here. */
 static uint8_t pixels_buffer[LCD_WIDTH];
 
 #define putstdio(x) write(1, x, strlen(x))
 
+#if USE_ILI9341
+/* Functions required for communication with the ILI9341. */
+void mk_ili9341_set_rst(bool state)
+{
+	gpio_put(GPIO_RST, state);
+}
+
+/* D/C pin: wired to the same GPIO the ILI9225 uses for RS. */
+void mk_ili9341_set_dc(bool state)
+{
+	gpio_put(GPIO_RS, state);
+}
+
+void mk_ili9341_set_cs(bool state)
+{
+	gpio_put(GPIO_CS, state);
+}
+
+void mk_ili9341_set_led(bool state)
+{
+	gpio_put(GPIO_LED, state);
+}
+
+void mk_ili9341_spi_write16(const uint16_t *halfwords, size_t len)
+{
+	spi_write16_blocking(spi0, halfwords, len);
+}
+
+/* The ILI9341 takes 8-bit commands and parameters, so temporarily switch the
+ * SPI frame size to 8 bits. Pixel data stays 16-bit. */
+void mk_ili9341_spi_write8(const uint8_t *bytes, size_t len)
+{
+	spi_set_format(spi0, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+	spi_write_blocking(spi0, bytes, len);
+	spi_set_format(spi0, 16, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST);
+}
+
+void mk_ili9341_delay_ms(unsigned ms)
+{
+	sleep_ms(ms);
+}
+#else
 /* Functions required for communication with the ILI9225. */
 void mk_ili9225_set_rst(bool state)
 {
@@ -172,6 +244,8 @@ void mk_ili9225_delay_ms(unsigned ms)
 {
 	sleep_ms(ms);
 }
+
+#endif
 
 /**
  * Returns a byte from the ROM file at the given address.
@@ -231,8 +305,13 @@ void core1_lcd_draw_line(const uint_fast8_t line)
 				[pixels_buffer[x] & 3];
 	}
 
+#if USE_ILI9341
+	/* A window is set per line, so skipped/interlaced lines land correctly. */
+	mk_ili9341_blit(fb, GB_SCREEN_X, GB_SCREEN_Y + line, LCD_WIDTH, 1);
+#else
 	mk_ili9225_set_x(line + 16);
 	mk_ili9225_write_pixels(fb, LCD_WIDTH);
+#endif
 	__atomic_store_n(&lcd_line_busy, 0, __ATOMIC_SEQ_CST);
 }
 
@@ -242,13 +321,15 @@ void main_core1(void)
 	union core_cmd cmd;
 
 	/* Initialise and control LCD on core 1. */
-	mk_ili9225_init();
+	display_init();
 
 	/* Clear LCD screen. */
-	mk_ili9225_fill(0x0000);
+	display_fill(0x0000);
 
+#if !USE_ILI9341
 	/* Set LCD window to DMG size. */
 	mk_ili9225_fill_rect(31,16,LCD_WIDTH,LCD_HEIGHT,0x0000);
+#endif
 
 	// Sleep used for debugging LCD window.
 	//sleep_ms(1000);
@@ -264,7 +345,7 @@ void main_core1(void)
 			break;
 
 		case CORE_CMD_IDLE_SET:
-			mk_ili9225_display_control(true, cmd.data);
+			display_control(DISPLAY_INVERT, cmd.data);
 			break;
 
 		case CORE_CMD_NOP:
@@ -467,9 +548,9 @@ uint16_t rom_file_selector_display_page(char filename[22][256],uint16_t num_page
 	f_unmount(pSD->pcName);
 
 	/* display *.gb rom files on screen */
-	mk_ili9225_fill(0x0000);
+	display_fill(0x0000);
 	for(uint8_t ifile=0;ifile<num_file;ifile++) {
-		mk_ili9225_text(filename[ifile],0,ifile*8,0xFFFF,0x0000);
+		display_text(filename[ifile],0,ifile*8,0xFFFF,0x0000);
     }
 	return num_file;
 }
@@ -489,7 +570,7 @@ void rom_file_selector() {
 
 	/* select the first rom */
 	uint8_t selected=0;
-	mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+	display_text(filename[selected],0,selected*8,0xFFFF,0xF800);
 
 	/* get user's input */
 	bool up,down,left,right,a,b,select,start;
@@ -513,21 +594,21 @@ void rom_file_selector() {
 		}
 		if(!down) {
 			/* select the next rom */
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0x0000);
+			display_text(filename[selected],0,selected*8,0xFFFF,0x0000);
 			selected++;
 			if(selected>=num_file) selected=0;
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+			display_text(filename[selected],0,selected*8,0xFFFF,0xF800);
 			sleep_ms(150);
 		}
 		if(!up) {
 			/* select the previous rom */
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0x0000);
+			display_text(filename[selected],0,selected*8,0xFFFF,0x0000);
 			if(selected==0) {
 				selected=num_file-1;
 			} else {
 				selected--;
 			}
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+			display_text(filename[selected],0,selected*8,0xFFFF,0xF800);
 			sleep_ms(150);
 		}
 		if(!right) {
@@ -541,7 +622,7 @@ void rom_file_selector() {
 			}
 			/* select the first file */
 			selected=0;
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+			display_text(filename[selected],0,selected*8,0xFFFF,0xF800);
 			sleep_ms(150);
 		}
 		if((!left) && num_page>0) {
@@ -550,7 +631,7 @@ void rom_file_selector() {
 			num_file=rom_file_selector_display_page(filename,num_page);
 			/* select the first file */
 			selected=0;
-			mk_ili9225_text(filename[selected],0,selected*8,0xFFFF,0xF800);
+			display_text(filename[selected],0,selected*8,0xFFFF,0xF800);
 			sleep_ms(150);
 		}
 		tight_loop_contents();
@@ -647,8 +728,8 @@ while(true)
 #if ENABLE_LCD
 #if ENABLE_SDCARD
 	/* ROM File selector */
-	mk_ili9225_init();
-	mk_ili9225_fill(0x0000);
+	display_init();
+	display_fill(0x0000);
 	rom_file_selector();
 #endif
 #endif
@@ -798,7 +879,7 @@ while(true)
 #endif
 		case 'c':
 		{
-			static ili9225_color_mode_e mode = ILI9225_COLOR_MODE_FULL;
+			static display_color_mode_e mode = DISPLAY_COLOR_MODE_FULL;
 			union core_cmd cmd;
 
 			mode = !mode;
